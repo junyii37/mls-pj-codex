@@ -1,12 +1,23 @@
-# 机器学习系统期末项目 · mynn
+# mynn · Codex 优化版
+
+本仓库基于机器学习系统课程项目 [junyii37/mls-pj](https://github.com/junyii37/mls-pj)（[原始版本 fcb6fee](https://github.com/junyii37/mls-pj/tree/fcb6fee824dd3cc9fecdbfee7fade71e9b556d1f)）。原始框架和课程实验由[原项目团队](https://github.com/junyii37/mls-pj/graphs/contributors)共同完成。
+
+**本版的代码审查、缺陷修复、算法优化、测试编写和性能验证均由 OpenAI Codex 独立完成。** 优化目标由项目作者提出。本版保留手写反向传播，优先改进可跨平台使用的算法。
+
+- [正确性修复](https://github.com/junyii37/mls-pj-codex/commit/2f1efc2013082a12768a3c954897efc71916d2f7) 覆盖非方形输入、步长不能整除、空洞卷积、残差连接和归一化等问题。
+- [性能优化](https://github.com/junyii37/mls-pj-codex/commit/409baca37feb43837057a06a8f76d8173cd31dad) 加入卷积算法选择、窗口复用、分块计算和只求输入梯度的反向传播。文中的[性能对比](#本地基准)以修复后的版本为基线。
+
+## 项目简介
 
 一个从零实现的卷积神经网络框架，用 MNIST 和 CIFAR-10 演示分类、反向传播与对抗训练。卷积、残差块、损失函数和优化器均手写梯度或更新规则。NumPy 负责 CPU 计算，CuPy 可用于 CUDA。训练脚本用 torchvision 读取和增强图像，测试用 PyTorch 的自动微分独立核对梯度。
 
 ## 快速开始
 
-在仓库根目录运行。建议使用 Python 3.12。只研究层和优化器时，安装基础包 `python -m pip install -e .` 即可。训练、画图和运行测试需要额外依赖。
+建议使用 Python 3.12。只研究层和优化器时，安装基础包 `python -m pip install -e .` 即可。训练、画图和运行测试需要额外依赖。
 
 ```bash
+git clone https://github.com/junyii37/mls-pj-codex.git
+cd mls-pj-codex
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[train,dev]'
@@ -77,7 +88,7 @@ python -m benchmarks.speed --scope inputs
 
 ### 本地基准
 
-对照为已修正梯度的 `ebc22e6`。同一台 Mac 上使用 Python 3.12，默认算法，关闭计时校准。对每种模型、模式分别预热 3 轮，再随机交替运行两个版本。batch 8 测 20 对，batch 64 测 12 对。下表为单步耗时中位数之比（旧版 / 新版），受系统负载影响。尚未在其他机器和 CuPy 上测量。
+对照为已修正梯度的 `2f1efc2`。同一台 Mac 上使用 Python 3.12，默认算法，关闭计时校准。对每种模型、模式分别预热 3 轮，再随机交替运行两个版本。batch 8 测 20 对，batch 64 测 12 对。下表为单步耗时中位数之比（旧版 / 新版），受系统负载影响。尚未在其他机器和 CuPy 上测量。
 
 | NumPy 与矩阵库 | batch | MNIST 训练 | MNIST 评估 | CIFAR-10 训练 | CIFAR-10 评估 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -117,7 +128,7 @@ python -m ruff check mynn tests benchmarks 'train&test'
 
 测试无需下载数据。覆盖 [卷积参数组合](tests/test_conv.py)、[梯度与优化器](tests/test_gradients.py)、[模型重载、训练与命令行](tests/test_training.py)。测试中既有 PyTorch 对照，也有独立的残差块有限差分检查。
 
-一次本地 CPU 复现实验使用 Python 3.12、NumPy 2.5.5、PyTorch 2.15.0 和 torchvision 0.29.2。以下命令使用 10,000 张训练图、10,000 张验证图和完整的 10,000 张测试图，本次训练的验证准确率为 96.18%，测试准确率为 96.33%。上一版本（`ebc22e6`）用相同配置训练得到 96.45% 测试准确率，其权重在新版重新评估仍为 96.45%。这两次单独训练不足以判定精度趋势。
+一次本地 CPU 复现实验使用 Python 3.12、NumPy 2.5.5、PyTorch 2.15.0 和 torchvision 0.29.2。以下命令使用 10,000 张训练图、10,000 张验证图和完整的 10,000 张测试图，本次训练的验证准确率为 96.18%，测试准确率为 96.33%。上一版本（`2f1efc2`）用相同配置训练得到 96.45% 测试准确率，其权重在新版重新评估仍为 96.45%。这两次单独训练不足以判定精度趋势。
 
 ```bash
 MYNN_BACKEND=numpy python -m mynn.cli train mnist --limit 10000 --batch_size 64 --num_epochs 5 --no-augment --seed 42
