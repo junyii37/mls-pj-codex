@@ -45,8 +45,11 @@ class CrossEntropy:
         self.cache = cp.exp(logp), Y
         return cross_entropy(logp, Y), accuracy(X, Y)
 
+    def logits_gradient(self):
+        return cross_entropy_grad(*self.cache)
+
     def backward(self):
-        grad = cross_entropy_grad(*self.cache)
+        grad = self.logits_gradient()
         if self.model is not None:
             return self.model.backward(grad)
         return grad

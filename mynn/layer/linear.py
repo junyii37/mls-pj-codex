@@ -48,4 +48,7 @@ class Linear(Layer):
         self.grads = {"W": cp.dot(X.T, grads), "b": cp.sum(grads, axis=0, keepdims=False)}
 
         # 返回输入梯度
+        return self.backward_input(grads)
+
+    def backward_input(self, grads):
         return cp.dot(grads, self.params["W"].T)

@@ -1,3 +1,5 @@
+from math import sqrt
+
 from mynn.backend import cp
 
 from .optimizer import Optimizer
@@ -22,6 +24,7 @@ class Adam(Optimizer):
             v *= self.beta2
             v += (1 - self.beta2) * grad**2
             self.state[key] = t, m, v
-            m_hat = m / (1 - self.beta1**t)
-            v_hat = v / (1 - self.beta2**t)
-            param -= self.lr * m_hat / (cp.sqrt(v_hat) + self.eps)
+            # Move scalar bias corrections outside the elementwise operations.
+            correction = sqrt(1 - self.beta2**t)
+            step = self.lr * correction / (1 - self.beta1**t)
+            param -= step * m / (cp.sqrt(v) + self.eps * correction)

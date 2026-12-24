@@ -237,3 +237,39 @@ def test_whole_residual_block_directional_derivative(downsample):
     h = 1e-6
     difference = ((model(x + h * direction) - model(x - h * direction)) * g).sum() / (2 * h)
     np.testing.assert_allclose(asnumpy(analytic), asnumpy(difference), rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("projection", [True, False])
+def test_input_only_gradients(training, projection):
+    channels = 4 if projection else 2
+    side = 3 if projection else 7
+    block = BasicBlock(2, channels, downsampling=projection)
+    model = Model([block, Flatten(), Linear(channels * side * side, 3)])
+    x = cp.random.randn(3, 2, 7, 7)
+    g = cp.random.randn(3, 3)
+    model(x, train=training)
+    reference = model.backward(g)
+    saved = [
+        (layer, key, v.copy()) for layer in model.leaf_layers() for key, v in layer.grads.items()
+    ]
+    model(x, train=training)
+    actual = model.backward_input(-g)
+    assert model.grad_input is actual
+    np.testing.assert_allclose(asnumpy(actual), -asnumpy(reference), atol=1e-9, rtol=1e-9)
+    for layer, key, before in saved:
+        np.testing.assert_array_equal(asnumpy(layer.grads[key]), asnumpy(before))
+
+
+@pytest.mark.parametrize("attack", [fgsm_attack, bim_attack, pgd_attack, pgd_kl_attack])
+def test_perturbations_match_full_backward(attack, monkeypatch):
+    model = Model([BasicBlock(1, 3), Flatten(), Linear(3 * 4 * 4, 2)])
+    x = cp.random.rand(3, 1, 4, 4).astype(cp.float32)
+    args = () if attack is pgd_kl_attack else (cp.array([1, 0, 1]), CrossEntropy(model))
+    cp.random.seed(926)
+    actual = attack(model, x, *args, epsilon=0.1, batch_size=2)
+    assert all(not layer.grads for layer in model.leaf_layers())
+    monkeypatch.setattr(model, "backward_input", model.backward)
+    cp.random.seed(926)
+    expected = attack(model, x, *args, epsilon=0.1, batch_size=2)
+    np.testing.assert_allclose(asnumpy(actual), asnumpy(expected), atol=1e-6)

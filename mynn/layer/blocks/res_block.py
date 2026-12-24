@@ -89,21 +89,24 @@ class BasicBlock(Layer):
         out = self.relu2.forward(out)
         return out
 
-    def backward(self, grad_out):
+    def backward_input(self, grad_out):
+        return self.backward(grad_out, parameters=False)
+
+    def backward(self, grad_out, *, parameters=True):
         # ReLU2
         grad = self.relu2.backward(grad_out)
         # 分支梯度
         grad_main, grad_sc = grad, grad
         # Shortcut path
         if self.short_conv is not None:
-            grad_sc = self.short_bn.backward(grad_sc)
-            grad_sc = self.short_conv.backward(grad_sc)
+            grad_sc = self.short_bn.backward(grad_sc, parameters=parameters)
+            grad_sc = self.short_conv.backward(grad_sc, parameters=parameters)
         # 主分支
-        grad = self.bn2.backward(grad_main)
-        grad = self.conv2.backward(grad)
+        grad = self.bn2.backward(grad_main, parameters=parameters)
+        grad = self.conv2.backward(grad, parameters=parameters)
         grad = self.relu1.backward(grad)
-        grad = self.bn1.backward(grad)
-        grad = self.conv1.backward(grad)
+        grad = self.bn1.backward(grad, parameters=parameters)
+        grad = self.conv1.backward(grad, parameters=parameters)
         # 合并梯度
         return grad + grad_sc
 
@@ -113,7 +116,7 @@ class BasicBlock(Layer):
 
     def set_training(self, train):
         for layer in self.children():
-            if isinstance(layer, BN):
+            if layer is not None and hasattr(layer, "set_training"):
                 layer.set_training(train)
 
     def clear_grad(self):

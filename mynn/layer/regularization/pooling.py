@@ -31,6 +31,8 @@ class Pooling(Layer):
         patches = cp.zeros((index.size, k * k), dtype=grads_in.dtype)
         patches[cp.arange(index.size), index] = grads_in.reshape(-1)
         blocks = patches.reshape(n, c, h, w, k, k).transpose(0, 1, 2, 4, 3, 5)
+        if shape[2:] == (h * k, w * k):
+            return blocks.reshape(shape)
         dx = cp.zeros(shape, dtype=grads_in.dtype)
         dx[:, :, : h * k, : w * k] = blocks.reshape(n, c, h * k, w * k)
         return dx

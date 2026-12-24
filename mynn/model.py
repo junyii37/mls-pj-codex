@@ -58,6 +58,13 @@ class Model:
         self.grad_input = grads
         return grads
 
+    def backward_input(self, grads):
+        """Compute dX only. Built-in layers leave existing parameter gradients intact."""
+        for layer in reversed(self.layers):
+            grads = getattr(layer, "backward_input", layer.backward)(grads)
+        self.grad_input = grads
+        return grads
+
     def leaf_layers(self, *, trainable_only=False):
         for parent in self.layers:
             if trainable_only and not parent.init["optimizable"]:
@@ -66,6 +73,13 @@ class Model:
             for child in children:
                 if child is not None and (not trainable_only or child.init["optimizable"]):
                     yield child
+
+    def tune_convolutions(self, enabled=True):
+        """Calibrate on the next training and evaluation batches. Never serialize timings."""
+        for layer in self.leaf_layers():
+            if isinstance(layer, nn.Conv):
+                layer.autotune = enabled
+                layer._plans.clear()
 
     def _batch_norms(self):
         return [layer for layer in self.leaf_layers() if isinstance(layer, nn.BN)]

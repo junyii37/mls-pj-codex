@@ -2,6 +2,7 @@
 
 from mynn.backend import cp
 from mynn.data import dataloader
+from mynn.loss import CrossEntropy
 
 
 def project_steps(x, gradient, epsilon, steps, step_size, *, random_start):
@@ -21,6 +22,9 @@ def classification_batch(model, x, y, loss_fn, epsilon, steps, step_size, *, ran
     def gradient(adv):
         logits = model.forward(adv, train=False)
         loss_fn.forward(logits, y)
+        # Custom losses may override backward, so keep their original dispatch.
+        if type(loss_fn) is CrossEntropy and hasattr(model, "backward_input"):
+            return model.backward_input(loss_fn.logits_gradient())
         grad = loss_fn.backward()
         if getattr(loss_fn, "model", model) is None:
             return model.backward(grad)

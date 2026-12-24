@@ -65,6 +65,11 @@ def parse_args(argv=None):
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--limit", type=int, help="Limit each split to N examples for smoke tests")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--tune-conv",
+        action="store_true",
+        help="Compare convolution algorithms once per layer and mode",
+    )
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--weight_decay", type=float)
     parser.add_argument("--rate", type=float)
@@ -110,6 +115,8 @@ def main(argv=None):
         train = preprocess(data, subset=slice(0, min(args.limit or split, split)))
         dev = preprocess(data, subset=slice(split, split + args.limit if args.limit else None))
         model = build_model(args.dataset, args.rate, args.weight_decay)
+        if args.tune_conv:
+            model.tune_convolutions()
         optimizer = Adam(model, lr=args.lr)
         runner = RunnerM(model, CrossEntropy(model), optimizer)
         run = runner.train(
@@ -144,6 +151,8 @@ def main(argv=None):
 
     print(f"Evaluating {checkpoint}")
     model = Model().load_model(checkpoint)
+    if args.tune_conv:
+        model.tune_convolutions()
     test = preprocess(
         dataset(root=args.data_dir, train=False, download=True), subset=slice(args.limit)
     )

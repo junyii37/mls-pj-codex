@@ -52,7 +52,40 @@ print(y.shape, dx.shape, layer.grads["W"].shape)
 
 最后一步把 dP 加回原图。第 i 个窗口中第 u 个元素来自 `i * stride + u * dilation`，反向时就写回这个位置。重叠窗口共享的像素收到多份梯度，未覆盖的位置保留零。以缓存的输入形状分配梯度，就不用从向下取整后的输出尺寸猜测输入大小。
 
-实现只在卷积核高宽上使用 Python 循环。矩阵乘法需要临时展开窗口，峰值内存随批量、通道数、输出面积和核面积增长。内存不足时优先减小 `--batch_size`。
+### 算法选择与内存开销
+
+默认的 `Conv(..., algorithm="auto")` 根据窗口重叠、步长、通道数和输出大小做确定性选择。两种算法的外部输入、输出和权重形状一致。
+
+- `rows` 把一个窗口的所有通道排成一行，按上表计算。适合通道多、输出空间较小的层。
+- `columns` 把每个偏移对应的整张特征图排成一行，直接计算 `Y.T = W @ P.T`。适合滑动密集的宽特征图。
+- 1×1 卷积直接取采样点。若卷积窗口恰好无重叠地铺满输入且无需分块，梯度只需重排。其余情况按索引累加，包含跨分块的重叠区域。
+- 训练时，每层默认最多保留 16 MiB 展开的窗口供反向复用。超过上限就保留窗口视图并在反向重新展开。设 `cache_bytes=0` 可关闭复用。评估时始终保留视图，因此 `train=False` 后仍可求输入梯度。
+- 大窗口矩阵按批次和输出行分块。默认 `tile_bytes=32 << 20` 是单个展开矩阵的目标大小，最小单位为单张图的一行输出。还需为输入、输出、权重、梯度和矩阵乘法的临时结果预留空间。各层缓存开销会累加。
+
+长时间训练可选 `--tune-conv`，或在创建模型后调用 `model.tune_convolutions()`。每层在第一次训练和第一次评估时分别计时。训练比较前向和反向总耗时，评估只比较前向。两种方案各预热一次、交替测量五次，另一种方案的中位耗时至少低 5% 才替换默认值。校准在临时层上执行，不更新模型参数。批次形状或精度发生变化时回到默认规则。选择结果只在当前模型实例中生效，短任务一般无需开启。
+
+```bash
+python -m mynn.cli train mnist --num_epochs 5 --tune-conv
+python -m benchmarks.speed --batch 8 --warmup 3 --repeat 15
+python -m benchmarks.speed --scope models --tune-conv
+python -m benchmarks.speed --scope inputs
+```
+
+[基准脚本](benchmarks/speed.py) 无需下载数据。输出首轮耗时、预热后中位数和上下四分位数，单位为毫秒。单层测量前向和反向，整网训练还包含交叉熵和 Adam 更新，评估包含前向与交叉熵。整网使用合成 FP32 批次，不计数据读取和增强。可用 `--scope layers --algorithm rows` 或 `--algorithm columns` 单独比较两种公式。不同算法的浮点累加顺序可能改变末位和后续训练轨迹。
+
+只求输入梯度时可在前向后调用 `model.backward_input(G)`。内置层保留已有参数梯度。卷积直接用 G 和 W 求 dP，省去重新展开 P 和计算 dW、db。内置交叉熵下的 FGSM、BIM、PGD 以及 TRADES 的扰动生成都走这条路径。`--scope inputs` 比较同一模型在评估模式下，前向加完整反传与前向加仅求输入梯度的总耗时。
+
+### 本地基准
+
+对照为已修正梯度的 `ebc22e6`。同一台 Mac 上使用 Python 3.12，默认算法，关闭计时校准。对每种模型、模式分别预热 3 轮，再随机交替运行两个版本。batch 8 测 20 对，batch 64 测 12 对。下表为单步耗时中位数之比（旧版 / 新版），受系统负载影响。尚未在其他机器和 CuPy 上测量。
+
+| NumPy 与矩阵库 | batch | MNIST 训练 | MNIST 评估 | CIFAR-10 训练 | CIFAR-10 评估 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.26.4 / OpenBLAS | 8 | 1.65× | 1.46× | 2.14× | 2.11× |
+| 2.5.5 / Accelerate | 8 | 2.19× | 1.60× | 2.65× | 2.98× |
+| 2.5.5 / Accelerate | 64 | 2.41× | 1.59× | 2.68× | 2.86× |
+
+NumPy 2.5.5、batch 64 的 CIFAR-10 训练中位耗时从 565.4 ms 降至 210.6 ms。缓存会增加内存占用。单独测这个网络时，每个版本各启 3 个进程，每个进程训练和评估各运行 7 步，进程峰值内存的中位数由 297.5 MiB 增至 308.3 MiB。
 
 ## 训练与评估
 
@@ -79,12 +112,12 @@ print(y.shape, dx.shape, layer.grads["W"].shape)
 
 ```bash
 MYNN_BACKEND=numpy python -m pytest -q
-python -m ruff check mynn tests 'train&test'
+python -m ruff check mynn tests benchmarks 'train&test'
 ```
 
 测试无需下载数据。覆盖 [卷积参数组合](tests/test_conv.py)、[梯度与优化器](tests/test_gradients.py)、[模型重载、训练与命令行](tests/test_training.py)。测试中既有 PyTorch 对照，也有独立的残差块有限差分检查。
 
-一次本地 CPU 复现实验使用 Python 3.12、NumPy 2.5.5、PyTorch 2.15.0 和 torchvision 0.29.2。以下命令使用 10,000 张训练图、10,000 张验证图和完整的 10,000 张测试图，得到验证准确率 96.14%，测试准确率 96.45%。不同环境和随机种子下结果可能有差异。
+一次本地 CPU 复现实验使用 Python 3.12、NumPy 2.5.5、PyTorch 2.15.0 和 torchvision 0.29.2。以下命令使用 10,000 张训练图、10,000 张验证图和完整的 10,000 张测试图，本次训练的验证准确率为 96.18%，测试准确率为 96.33%。上一版本（`ebc22e6`）用相同配置训练得到 96.45% 测试准确率，其权重在新版重新评估仍为 96.45%。这两次单独训练不足以判定精度趋势。
 
 ```bash
 MYNN_BACKEND=numpy python -m mynn.cli train mnist --limit 10000 --batch_size 64 --num_epochs 5 --no-augment --seed 42

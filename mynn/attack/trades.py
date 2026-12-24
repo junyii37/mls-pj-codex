@@ -11,12 +11,14 @@ def pgd_kl_attack(
 ):
     """Maximize KL(clean || perturbed) with frozen normalization and dropout."""
 
+    backward = getattr(model, "backward_input", model.backward)
+
     def perturb(x):
         p = softmax(model.forward(x, train=False))
 
         def gradient(adv):
             q = softmax(model.forward(adv, train=False))
-            return model.backward((q - p) / len(x))
+            return backward((q - p) / len(x))
 
         # Starting exactly at x would give zero KL gradient.
         return project_steps(x, gradient, epsilon, num_steps, step_size, random_start=True)

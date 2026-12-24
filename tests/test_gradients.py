@@ -74,6 +74,11 @@ def test_batch_norm_train_and_eval():
     layer = BN((0, 2, 3), (1, 3, 1, 1))
     model = Model([layer])
     bn = torch.nn.BatchNorm2d(3).double()
+    # The input-gradient formula factors gamma out of two reductions.
+    # Also cover negative and zero scales instead of checking only the identity.
+    with torch.no_grad():
+        bn.weight.copy_(torch.tensor([0.0, -1.5, 2.0]))
+        layer.params["gamma"][...] = cp.asarray(bn.weight.detach().numpy()).reshape(1, 3, 1, 1)
     for train in [True, True, False]:
         t = torch.tensor(rng.normal(size=(3, 3, 4, 5)), requires_grad=True)
         bn.train(train)
@@ -130,3 +135,17 @@ def test_optimizer(optimizer, reference, options):
         ref.step()
         for k, v in params.items():
             match(op.params[k], v, 1e-6)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_batch_norm_without_affine(training):
+    data = np.random.default_rng(3).standard_normal((3, 4, 5, 7))
+    x = torch.tensor(data, requires_grad=True)
+    bn = torch.nn.BatchNorm2d(4, affine=False).double().train(training)
+    ref = bn(x)
+    g = torch.cos(x.detach())
+    ref.backward(g)
+    layer = BN((0, -2, -1), (4,), optimizable=False, train=training)
+    match(layer(cp.asarray(data)), ref, 1e-6)
+    match(layer.backward(cp.asarray(g.numpy())), x.grad, 1e-6)
+    assert not layer.grads

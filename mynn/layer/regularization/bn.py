@@ -66,7 +66,8 @@ class BN(Layer):
         if train:
             # 计算 batch 统计量
             mu = cp.mean(X, axis=dims, keepdims=True)
-            var = cp.var(X, axis=dims, keepdims=True)
+            centered = X - mu
+            var = cp.mean(centered * centered, axis=dims, keepdims=True)
             # 更新移动平均
             self.running_mean = mom * self.running_mean + (1 - mom) * mu.reshape(
                 self.running_mean.shape
@@ -79,11 +80,12 @@ class BN(Layer):
             )
         else:
             # 直接使用累积值
-            mu, var = self.running_mean.reshape(broadcast), self.running_var.reshape(broadcast)
+            centered = X - self.running_mean.reshape(broadcast)
+            var = self.running_var.reshape(broadcast)
 
         # 标准化：移除均值，再除以标准差
         inv_std = 1.0 / cp.sqrt(var + eps)
-        X_norm = (X - mu) * inv_std
+        X_norm = centered * inv_std
         # 缓存用于反向
         self.cache = (X_norm, inv_std, X.shape, dims, train)
 
@@ -94,7 +96,10 @@ class BN(Layer):
             )
         return X_norm
 
-    def backward(self, grad):
+    def backward_input(self, grad):
+        return self.backward(grad, parameters=False)
+
+    def backward(self, grad, *, parameters=True):
         """
         计算 gamma、beta、和输入 X 的梯度：
           - gamma 梯度: grad * X_norm
@@ -102,25 +107,23 @@ class BN(Layer):
           - X 梯度: 根据链式法则处理归一化部分
         """
         X_norm, inv_std, shape, dims, training = self.cache
-        M = prod(shape[d] for d in dims)
+        # gamma 在被归约的维度上为常数。计算 dX 时可直接复用
+        # dBeta = sum(g) 和 dGamma = sum(g * X_norm)，无需重复求和。
+        affine_grad = parameters and self.init["optimizable"]
+        if training or affine_grad:
+            dbeta = grad.sum(axis=dims, keepdims=True)
+            dgamma = (grad * X_norm).sum(axis=dims, keepdims=True)
 
+        scale = inv_std
+        if affine_grad:
+            self.grads["gamma"] = dgamma.reshape(self.params["gamma"].shape)
+            self.grads["beta"] = dbeta.reshape(self.params["beta"].shape)
         if self.init["optimizable"]:
-            # 参数梯度
-            self.grads["gamma"] = cp.sum(grad * X_norm, axis=dims).reshape(
-                self.params["gamma"].shape
-            )
-            self.grads["beta"] = cp.sum(grad, axis=dims).reshape(self.params["beta"].shape)
-            grad_norm = grad * self.params["gamma"].reshape(inv_std.shape)
-        else:
-            grad_norm = grad
-
-        if not training:
-            return grad_norm * inv_std
-        # 输入梯度: 平衡减去均值和规范化项
-        dY = cp.sum(grad_norm, axis=dims, keepdims=True)
-        dYX = cp.sum(grad_norm * X_norm, axis=dims, keepdims=True)
-        dX = (grad_norm - dY / M - X_norm * dYX / M) * inv_std
-        return dX
+            scale = self.params["gamma"].reshape(inv_std.shape) * inv_std
+        if training:
+            count = prod(shape[d] for d in dims)
+            grad = grad - dbeta / count - X_norm * (dgamma / count)
+        return grad * scale
 
     def set_training(self, train: bool):
         """切换训练/测试模式"""
