@@ -1,29 +1,20 @@
-import cupy as cp
+import numpy as np
+
+from mynn.backend import cp
 
 
-def dataloader(dataset, batch_size, shuffle=True):
-    """
-    [Inputs]
-        dataset: tuple (numpy.ndarray)
-        batch_size: int
-        shuffle: bool
-
-    [Yields]
-        batch_images, batch_labels: cupy.ndarray
-    """
+def dataloader(dataset, batch_size, shuffle=True, transform=None):
+    """Slice on the source device. Only upload a minibatch at a time."""
     images, labels = dataset
-
-    # 在此处将 numpy 数组转换为 cupy 数组
-    images = cp.array(images)
-    labels = cp.array(labels)
-
     n = len(images)
-    index = cp.arange(n)
-
-    if shuffle:
-        cp.random.shuffle(index)
-
-    for i in range(0, n, batch_size):
-        j = min(i + batch_size, n)
-        yield images[index[i:j]], labels[index[i:j]]
-
+    if n == 0 or n != len(labels) or batch_size <= 0:
+        raise ValueError("Expected equally sized nonempty data and positive batch_size")
+    order = np.random.permutation(n) if shuffle else None
+    for start in range(0, n, batch_size):
+        idx = slice(start, start + batch_size)
+        if order is not None:
+            idx = order[idx]
+        x = images[idx]
+        if transform is not None:
+            x = transform(x)
+        yield cp.asarray(x), cp.asarray(labels[idx])

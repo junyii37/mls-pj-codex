@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mls-pj"
+version = "0.2.0"
+description = "A teaching CNN framework with hand-written NumPy and CuPy gradients"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "tqdm>=4.64"]
+
+[project.optional-dependencies]
+train = ["torch>=2.2", "torchvision>=0.17", "matplotlib>=3.7"]
+dev = ["pytest>=8", "ruff>=0.9"]
+
+[tool.setuptools.packages.find]
+include = ["mynn*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["*.ipynb"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

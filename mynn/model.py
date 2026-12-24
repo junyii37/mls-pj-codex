@@ -1,53 +1,54 @@
 import pickle
+import warnings
 from pathlib import Path
-from typing import List, Optional, Tuple, Dict, Any
-
-import cupy as cp
-import matplotlib.pyplot as plt
-from matplotlib import rcParams
 
 import mynn.layer as nn
 
+from .backend import asnumpy, cp
+
 
 def name_to_layer(name):
-    """
-    将字符串映射到 Layer 类。后续若添加新层，只需在此注册。
-    """
-    mapping = {
-        'Linear': nn.Linear,
-        'Conv': nn.Conv,
-        'LeakyReLU': nn.LeakyReLU,
-        'ReLU': nn.ReLU,
-        'Sigmoid': nn.Sigmoid,
-        'Tanh': nn.Tanh,
-        'Softmax': nn.Softmax,
-        'BN': nn.BN,
-        'Dropout': nn.Dropout,
-        'Flatten': nn.Flatten,
-        'Pooling': nn.Pooling,
-        'BasicBlock': nn.BasicBlock,
-    }
-    try:
-        return mapping[name]
-    except KeyError:
+    classes = (
+        nn.Linear,
+        nn.Conv,
+        nn.LeakyReLU,
+        nn.ReLU,
+        nn.Sigmoid,
+        nn.Tanh,
+        nn.Softmax,
+        nn.BN,
+        nn.Dropout,
+        nn.Flatten,
+        nn.Pooling,
+        nn.BasicBlock,
+    )
+    mapping = {cls.__name__: cls for cls in classes}
+    if name not in mapping:
         raise ValueError(f"Unknown layer name: {name}")
+    return mapping[name]
+
+
+def _params(layer):
+    if layer is None:
+        return None
+    if isinstance(layer, nn.BasicBlock):
+        return [_params(child) for child in layer.children()]
+    return {key: asnumpy(value) for key, value in layer.params.items()}
 
 
 class Model:
-    """神经网络模型类，支持保存/加载和参数可视化。"""
+    """Sequential model with explicit backward and per-call train/eval mode."""
 
-    def __init__(self, layers = None):
-        self.layers = layers
+    def __init__(self, layers=None):
+        self.layers = list(layers) if layers is not None else []
 
     def __call__(self, X, train=True):
         return self.forward(X, train=train)
 
     def forward(self, X, train=True):
         for layer in self.layers:
-            # 根据 训练/测试 模式设定 Dropout 层的行为模式
-            if isinstance(layer, nn.Dropout):
+            if hasattr(layer, "set_training"):
                 layer.set_training(train)
-
             X = layer.forward(X)
         return X
 
@@ -57,147 +58,82 @@ class Model:
         self.grad_input = grads
         return grads
 
+    def leaf_layers(self, *, trainable_only=False):
+        for parent in self.layers:
+            if trainable_only and not parent.init["optimizable"]:
+                continue
+            children = parent.children() if isinstance(parent, nn.BasicBlock) else (parent,)
+            for child in children:
+                if child is not None and (not trainable_only or child.init["optimizable"]):
+                    yield child
+
+    def _batch_norms(self):
+        return [layer for layer in self.leaf_layers() if isinstance(layer, nn.BN)]
+
+    def recalibrate_bn(self, batches):
+        """Refresh missing running state from training minibatches, with dropout disabled."""
+        norms = self._batch_norms()
+        if not norms:
+            return
+        momenta = [bn.init["momentum"] for bn in norms]
+        seen = 0
+        try:
+            for x, _ in batches:
+                for bn in norms:
+                    # The first minibatch replaces stale statistics entirely.
+                    bn.init["momentum"] = seen / (seen + len(x))
+                for layer in self.layers:
+                    if hasattr(layer, "set_training"):
+                        layer.set_training(not isinstance(layer, nn.Dropout))
+                    x = layer.forward(x)
+                seen += len(x)
+            if not seen:
+                raise ValueError("Recalibration requires training examples")
+        finally:
+            for bn, momentum in zip(norms, momenta):
+                bn.init["momentum"] = momentum
+            for layer in self.layers:
+                if hasattr(layer, "set_training"):
+                    layer.set_training(False)
+
     def save_model(self, file_path):
-        """
-        保存模型结构与参数。
-        """
-        # 创建文件夹
+        """Store NumPy arrays so CPU and GPU checkpoints are interchangeable."""
         path = Path(file_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-
-        # 构造 model_info 字典
-        model_info = {
-            'layers': [],
-            'init': [],
-            'params': []
+        info = {
+            "layers": [type(layer).__name__ for layer in self.layers],
+            "init": [layer.init for layer in self.layers],
+            "params": [_params(layer) for layer in self.layers],
+            "batch_norm": [
+                (asnumpy(b.running_mean), asnumpy(b.running_var)) for b in self._batch_norms()
+            ],
         }
-
-        # 保存模型
-        for layer in self.layers:
-            # 保存类名和初始化参数
-            model_info['layers'].append(layer.__class__.__name__)
-            model_info['init'].append(layer.init)
-            # 将可优化参数转换为 numpy 数组并保存
-            if hasattr(layer, 'set_params') and isinstance(layer, nn.BasicBlock):
-                # 递归保存子层参数
-                sub_params = []
-                for sublayer in [layer.conv1, layer.bn1, layer.conv2, layer.bn2,
-                                 layer.short_conv, layer.short_bn]:
-                    if sublayer is not None and hasattr(sublayer, 'params'):
-                        sub_params.append({k: v.get() for k, v in sublayer.params.items()})
-                    else:
-                        sub_params.append(None)
-                model_info['params'].append(sub_params)
-            else:
-                params = {k: v.get() for k, v in layer.params.items()}
-                model_info['params'].append(params)
-
-        # 写入文件
-        with open(path, 'wb') as f:
-            pickle.dump(model_info, f)
-
-        print(f"### Best model saved to: {path}")
+        with path.open("wb") as f:
+            pickle.dump(info, f, protocol=pickle.HIGHEST_PROTOCOL)
 
     def load_model(self, file_path):
-        """
-        从文件加载模型结构与参数，重置当前 layers 列表。
-        Returns:
-          self，方便链式调用
-        """
-        path = Path(file_path)
+        """Load a trusted pickle. Preserve the current model if reconstruction fails."""
+        with Path(file_path).open("rb") as f:
+            info = pickle.load(f)
+        loaded = Model()
+        for name, args, params in zip(info["layers"], info["init"], info["params"], strict=True):
+            layer = name_to_layer(name)(**args)
+            layer.set_params(params)
+            loaded.layers.append(layer)
 
-        with open(path, 'rb') as f:
-            model_info = pickle.load(f)
-
-        self.layers = []
-        for name, init_args, params in zip(model_info['layers'],
-                                           model_info['init'],
-                                           model_info['params']):
-            class_layer = name_to_layer(name)
-            layer = class_layer(**init_args) if init_args else class_layer()
-            if layer.init['optimizable']:
-                layer.set_params(params)
-            self.layers.append(layer)
-
-        print(f"Model loaded from: {path}")
-        # 返回模型
+        norms = loaded._batch_norms()
+        if "batch_norm" in info:
+            for bn, (mean, var) in zip(norms, info["batch_norm"], strict=True):
+                if mean.shape != bn.running_mean.shape or var.shape != bn.running_var.shape:
+                    raise ValueError("Invalid BatchNorm statistics")
+                bn.running_mean = cp.asarray(mean)
+                bn.running_var = cp.asarray(var)
+        elif norms:
+            warnings.warn(
+                "Legacy checkpoint lacks BatchNorm statistics. Recalibrate on "
+                "training data before evaluation.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        self.layers = loaded.layers
         return self
-
-    # def visualize_parameters(self, max_cols: int = 4, save_dir: Optional[str] = None) -> None:
-    #     """
-    #     遍历所有可训练参数，分别用直方图、热力图、卷积核图展示。
-    #     Args:
-    #       max_cols: 卷积核网格每行最大数量
-    #       save_dir: 若指定，则将图像写入该目录，不仅仅 plt.show()
-    #     """
-    #     if save_dir:
-    #         out_dir = Path(save_dir)
-    #         out_dir.mkdir(parents=True, exist_ok=True)
-    #     else:
-    #         out_dir = None
-    #
-    #     # 中文支持
-    #     rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei']
-    #     rcParams['axes.unicode_minus'] = False
-    #
-    #     for idx, lyr in enumerate(self.layers):
-    #         if not hasattr(lyr, 'params') or lyr.params is None:
-    #             continue
-    #
-    #         for name, arr in lyr.params.items():
-    #             data = arr.get()  # 转为 NumPy
-    #
-    #             title = f"Layer {idx} ({lyr.__class__.__name__}) {name} {data.shape}"
-    #             if data.ndim == 1:
-    #                 self._plot_hist1d(data, title, out_dir, f"{idx}_{name}.png")
-    #             elif data.ndim == 2:
-    #                 self._plot_heatmap2d(data, title, out_dir, f"{idx}_{name}.png")
-    #             elif data.ndim == 4:
-    #                 self._plot_kernels4d(data, title, max_cols, out_dir, f"{idx}_{name}.png")
-    #             else:
-    #                 print(f"Skipping {data.ndim}D param: {name}")
-    #
-    # @staticmethod
-    # def _plot_hist1d(data, title, out_dir: Optional[Path], fname: str):
-    #     fig, ax = plt.subplots(figsize=(6, 3))
-    #     ax.hist(data, bins=50, edgecolor='black')
-    #     ax.set(title=title, xlabel="值", ylabel="频次")
-    #     plt.tight_layout()
-    #     if out_dir:
-    #         fig.savefig(out_dir / fname)
-    #     plt.show()
-    #
-    # @staticmethod
-    # def _plot_heatmap2d(data, title, out_dir: Optional[Path], fname: str):
-    #     fig, ax = plt.subplots(figsize=(6, 4))
-    #     im = ax.imshow(data.T, aspect='auto')
-    #     fig.colorbar(im, ax=ax)
-    #     ax.set(title=title, xlabel="in", ylabel="out")
-    #     plt.tight_layout()
-    #     if out_dir:
-    #         fig.savefig(out_dir / fname)
-    #     plt.show()
-    #
-    # @staticmethod
-    # def _plot_kernels4d(data, title, max_cols, out_dir: Optional[Path], fname: str):
-    #     # 将 (C_out, C_in, H, W) 展平至 (C_out*C_in, H, W)
-    #     kernels = data.reshape(-1, *data.shape[2:])
-    #     num = kernels.shape[0]
-    #     rows = min((num + max_cols - 1) // max_cols, 8)
-    #     fig = plt.figure(figsize=(12, 6))
-    #     fig.suptitle(title)
-    #     # 直方图
-    #     ax0 = fig.add_subplot(1, 2, 1)
-    #     ax0.hist(kernels.flatten(), bins=50, edgecolor='black')
-    #     ax0.set(title="整体直方图", xlabel="值", ylabel="频次")
-    #     # 核可视化
-    #     gs = fig.add_gridspec(1, 2, width_ratios=[1, 2])
-    #     sub_gs = gs[0,1].subgridspec(rows, max_cols, wspace=0.2, hspace=0.2)
-    #     for i, ker in enumerate(kernels[:rows*max_cols]):
-    #         ax = fig.add_subplot(sub_gs[i])
-    #         ax.imshow(ker, cmap='coolwarm')
-    #         ax.axis('off')
-    #     plt.tight_layout()
-    #     if out_dir:
-    #         fig.savefig(out_dir / fname)
-    #     plt.show()

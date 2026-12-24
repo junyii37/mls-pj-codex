@@ -1,22 +1,29 @@
-from ..layer import Layer
 from ..activation import ReLU
-from ..regularization import BN
-from .. import Conv
+from ..conv import Conv
 from ..initialization import He
-
+from ..layer import Layer
+from ..regularization import BN
 
 
 class BasicBlock(Layer):
-    def __init__(self, in_channels, out_channels, downsampling=False, initialize_method=He, weight_decay=0.2, optimizable=True):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        downsampling=False,
+        initialize_method=He,
+        weight_decay=0.2,
+        optimizable=True,
+    ):
         super().__init__()
         # 基块配置参数
         self.init = {
-            'in_channels': in_channels,
-            'out_channels': out_channels,
-            'downsampling': downsampling,
-            'initialize_method': initialize_method,
-            'weight_decay': weight_decay,
-            'optimizable': optimizable
+            "in_channels": in_channels,
+            "out_channels": out_channels,
+            "downsampling": downsampling,
+            "initialize_method": initialize_method,
+            "weight_decay": weight_decay,
+            "optimizable": optimizable,
         }
         # BasicBlock 本身无直接可优化参数，交由子层管理
         self.params = {}
@@ -30,12 +37,9 @@ class BasicBlock(Layer):
             padding=1,
             initialize_method=initialize_method,
             weight_decay=weight_decay,
-            optimizable=optimizable
+            optimizable=optimizable,
         )
-        self.bn1 = BN(
-            normalized_dims=(0, 2, 3),
-            param_shape=(1, out_channels, 1, 1)
-        )
+        self.bn1 = BN(normalized_dims=(0, 2, 3), param_shape=(1, out_channels, 1, 1))
         self.relu1 = ReLU()
         self.conv2 = Conv(
             in_channel=out_channels,
@@ -45,36 +49,27 @@ class BasicBlock(Layer):
             padding=1,
             initialize_method=initialize_method,
             weight_decay=weight_decay,
-            optimizable=optimizable
+            optimizable=optimizable,
         )
-        self.bn2 = BN(
-            normalized_dims=(0, 2, 3),
-            param_shape=(1, out_channels, 1, 1)
-        )
+        self.bn2 = BN(normalized_dims=(0, 2, 3), param_shape=(1, out_channels, 1, 1))
         # Shortcut 分支
-        if downsampling:
+        if downsampling or in_channels != out_channels:
             self.short_conv = Conv(
                 in_channel=in_channels,
                 out_channel=out_channels,
-                kernel=2,
-                stride=2,
+                kernel=2 if downsampling else 1,
+                stride=2 if downsampling else 1,
                 padding=0,
                 initialize_method=initialize_method,
                 weight_decay=weight_decay,
-                optimizable=optimizable
+                optimizable=optimizable,
             )
-            self.short_bn = BN(
-                normalized_dims=(0, 2, 3),
-                param_shape=(1, out_channels, 1, 1)
-            )
+            self.short_bn = BN(normalized_dims=(0, 2, 3), param_shape=(1, out_channels, 1, 1))
         else:
             self.short_conv = None
             self.short_bn = None
         # 最后激活
         self.relu2 = ReLU()
-
-    def __call__(self, X):
-        return self.forward(X)
 
     def forward(self, X):
         # 主分支
@@ -92,12 +87,9 @@ class BasicBlock(Layer):
         # 相加并激活
         out = out + sc
         out = self.relu2.forward(out)
-        # 缓存用于 backward
-        self.cache = (X, sc)
         return out
 
     def backward(self, grad_out):
-        X, sc = self.cache
         # ReLU2
         grad = self.relu2.backward(grad_out)
         # 分支梯度
@@ -115,15 +107,23 @@ class BasicBlock(Layer):
         # 合并梯度
         return grad + grad_sc
 
+    def children(self):
+        # Keep the original six checkpoint slots, including optional projections.
+        return self.conv1, self.bn1, self.conv2, self.bn2, self.short_conv, self.short_bn
+
+    def set_training(self, train):
+        for layer in self.children():
+            if isinstance(layer, BN):
+                layer.set_training(train)
+
     def clear_grad(self):
-        """清空子层梯度"""
-        for layer in [self.conv1, self.bn1, self.conv2, self.bn2,
-                      self.short_conv, self.short_bn]:
-            if layer is not None and hasattr(layer, 'clear_grad'):
+        for layer in self.children():
+            if layer is not None:
                 layer.clear_grad()
 
     def set_params(self, params):
-        for layer, param in zip([self.conv1, self.bn1, self.conv2, self.bn2,
-                      self.short_conv, self.short_bn], params):
-            if layer is not None and hasattr(layer, 'set_params'):
-                layer.set_params(param)
+        for layer, state in zip(self.children(), params, strict=True):
+            if layer is not None:
+                if state is None:
+                    raise ValueError("Missing projection parameters in BasicBlock")
+                layer.set_params(state)

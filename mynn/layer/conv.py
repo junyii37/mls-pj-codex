@@ -1,135 +1,126 @@
-from .layer import Layer
+"""NCHW cross-correlation. Forward and backward use the same window coordinates."""
+
+from numbers import Integral
+
+from mynn.backend import cp, sliding_window_view
+
 from .initialization import He
-import cupy as cp
-from cupy.lib.stride_tricks import sliding_window_view
+from .layer import Layer
+
+
+def _pair(value, name, minimum=1):
+    pair = (value, value) if isinstance(value, Integral) else value
+    if (
+        not isinstance(pair, (tuple, list))
+        or len(pair) != 2
+        or not all(isinstance(i, Integral) and i >= minimum for i in pair)
+    ):
+        raise ValueError(f"{name} must be an integer or pair >= {minimum}")
+    return tuple(map(int, pair))
 
 
 def zero_pad(inputs, padding=0):
-    """
-    输入： (batch_size, channel, h, w)
-    输出： (batch_size, channel, h_padded, w_padded)
-    """
-    return cp.pad(inputs, (
-        (0, 0),
-        (0, 0),
-        (padding, padding),
-        (padding, padding)
-    ), mode='constant', constant_values=0)
+    ph, pw = _pair(padding, "padding", 0)
+    if not ph and not pw:
+        return inputs
+    return cp.pad(inputs, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
 
 
 def dilate(inputs, stride=1):
-    """
-    输入： (batch_size, channel, h, w)
-    输出： (batch_size, channel, h_dilated, w_dilated)
-    """
-    # 对 grads 做膨胀
-    N, C, H, W = inputs.shape
-    shape = (
-        N,
-        C,
-        stride * (H - 1) + 1,
-        stride * (W - 1) + 1
-    )
-    X_dilated = cp.zeros(shape)
-    for i in range(H):
-        for j in range(W):
-            X_dilated[..., i * stride, j * stride] = inputs[..., i, j]
-    return X_dilated
+    """Insert zeros between samples (legacy helper, distinct from kernel dilation)."""
+    sh, sw = _pair(stride, "stride")
+    n, c, h, w = inputs.shape
+    out = cp.zeros((n, c, (h - 1) * sh + 1, (w - 1) * sw + 1), dtype=inputs.dtype)
+    out[:, :, ::sh, ::sw] = inputs
+    return out
 
 
-def sliding(inputs, kernel, stride=1):
-    """
-    输入： (batch_size, channel, h, w)
-    输出： (batch_size, channel, h_out, w_out, kernel, kernel)
-    """
-    windows = sliding_window_view(x=inputs, window_shape=(kernel, kernel), axis=(2, 3))
-    return windows[:, :, ::stride, ::stride, :, :]
+def sliding(inputs, kernel, stride=1, dilation=1):
+    """View of all input patches, indexed by (n, c, i, j, u, v)."""
+    kh, kw = _pair(kernel, "kernel")
+    sh, sw = _pair(stride, "stride")
+    dh, dw = _pair(dilation, "dilation")
+    span = ((kh - 1) * dh + 1, (kw - 1) * dw + 1)
+    if any(k > size for k, size in zip(span, inputs.shape[-2:])):
+        raise ValueError("Effective kernel is larger than the padded input")
+    windows = sliding_window_view(inputs, span, axis=(2, 3))
+    return windows[:, :, ::sh, ::sw, ::dh, ::dw]
 
 
 class Conv(Layer):
-    """ 卷积层 """
-    def __init__(self, in_channel, out_channel, kernel=3, stride=1, padding=1, initialize_method=He, weight_decay=0, optimizable=True):
+    """卷积层。kernel、stride、padding 和 dilation 均可分别指定高和宽。"""
+
+    def __init__(
+        self,
+        in_channel,
+        out_channel,
+        kernel=3,
+        stride=1,
+        padding=1,
+        initialize_method=He,
+        weight_decay=0,
+        optimizable=True,
+        dilation=1,
+    ):
         super().__init__()
-
-        self.init = {
-            'in_channel': in_channel,
-            'out_channel': out_channel,
-            'kernel': kernel,
-            'stride': stride,
-            'padding': padding,
-            'initialize_method': initialize_method,
-            'weight_decay': weight_decay,
-            'optimizable': optimizable
-        }
-
-        # 初始化参数
+        self.init = dict(
+            in_channel=in_channel,
+            out_channel=out_channel,
+            kernel=kernel,
+            stride=stride,
+            padding=padding,
+            initialize_method=initialize_method,
+            weight_decay=weight_decay,
+            optimizable=optimizable,
+            dilation=dilation,
+        )
+        self.kernel = _pair(kernel, "kernel")
+        self.stride = _pair(stride, "stride")
+        self.padding = _pair(padding, "padding", 0)
+        self.dilation = _pair(dilation, "dilation")
         self.params = {
-            'W': initialize_method(size=(out_channel, in_channel, kernel, kernel)),
-            'b': initialize_method(size=(out_channel,))
+            "W": initialize_method(size=(out_channel, in_channel, *self.kernel)),
+            "b": initialize_method(size=(out_channel,)),
         }
 
-        a=1
-
-    def __call__(self, X):
-        return self.forward(X)
+    def _patches(self, x):
+        # (N, Hout, Wout, C, Kh, Kw)，每个输出位置对应矩阵的一行。
+        return sliding(x, self.kernel, self.stride, self.dilation).transpose(0, 2, 3, 1, 4, 5)
 
     def forward(self, X):
-        """
-        输入： (batch_size, in_channel, h_in, w_in)
-        输出： (batch_size, out_channel, h_out, w_out)
-        """
-        # 对 X 进行零填充
-        X = zero_pad(inputs=X, padding=self.init['padding'])
-        self.cache = X  # 缓存填充后的 X
-
-        # 生成滑动窗口
-        X_windows = sliding(inputs=X, kernel=self.init['kernel'], stride=self.init['stride'])
-
-        # Y = W * X + b
-        Y = cp.einsum('nchwuv,ocuv->nohw', X_windows, self.params['W']) + self.params['b'].reshape(1, -1, 1, 1)
-        return Y
+        W = self.params["W"]
+        if X.ndim != 4 or X.shape[1] != W.shape[1]:
+            raise ValueError(f"Expected NCHW with {W.shape[1]} channels, got {X.shape}")
+        self.cache = zero_pad(X, self.padding)
+        patches = self._patches(self.cache)
+        n, h, w = patches.shape[:3]
+        weights = W.reshape(W.shape[0], -1)
+        y = patches.reshape(n * h * w, -1) @ weights.T + self.params["b"]
+        return y.reshape(n, h, w, -1).transpose(0, 3, 1, 2)
 
     def backward(self, grads):
-        """
-        输入： (batch_size, out_channel, h_out, w_out)
-        输出： (batch_size, in_channel, h_in, w_in)
+        X, W = self.cache, self.params["W"]
+        patches = self._patches(X)
+        n, h, w, _, kh, kw = patches.shape
+        if grads.shape != (n, W.shape[0], h, w):
+            raise ValueError(f"Expected gradient {(n, W.shape[0], h, w)}, got {grads.shape}")
+        # Y = P @ W.T + b。重建 P，避免在层间长期缓存展开后的大矩阵。
+        g = grads.transpose(0, 2, 3, 1).reshape(n * h * w, -1)
+        self.grads["b"] = g.sum(axis=0)
+        self.grads["W"] = (g.T @ patches.reshape(n * h * w, -1)).reshape(W.shape)
+        dp = (g @ W.reshape(W.shape[0], -1)).reshape(patches.shape)
 
-        同时会计算并存储参数的梯度。
-        """
-        # b 的反向传播
-        self.grads['b'] = cp.sum(grads, axis=(0, 2, 3), keepdims=False)
+        # 前向从 (i*sh + u*dh, j*sw + v*dw) 取值，反向就往原位置累加。
+        # 窗口未覆盖的行列保留零梯度，重叠部分累加所有贡献。
+        sh, sw = self.stride
+        dh, dw = self.dilation
+        dx = cp.zeros(X.shape, dtype=dp.dtype)
+        for u in range(kh):
+            for v in range(kw):
+                i, j = u * dh, v * dw
+                dx[:, :, i : i + h * sh : sh, j : j + w * sw : sw] += dp[..., u, v].transpose(
+                    0, 3, 1, 2
+                )
 
-        ## 对 grads 做膨胀
-        grads_dilated = dilate(inputs=grads, stride=self.init['stride'])
-
-        # W 的反向传播
-        X = self.cache
-        h_out_dilated = grads_dilated.shape[2]
-        X_windows = sliding(inputs=X, kernel=h_out_dilated, stride=1)
-        self.grads['W'] = cp.einsum('ncuvhw,nohw->ocuv', X_windows, grads_dilated)
-
-
-        # X 的反向传播
-        # 对膨胀后的 grads 进行填充
-        grads_dilated_padded = zero_pad(inputs=grads_dilated, padding=self.init['kernel'] - 1)
-
-        ## 对 W 做 180 度旋转
-        W_rot180 = cp.rot90(self.params['W'], axes=(2, 3), k=2)
-
-        ## 反向传播
-        grads_dilated_padded_windows = sliding(inputs=grads_dilated_padded, kernel=self.init['kernel'], stride=1)
-        dX_padded = cp.einsum('nohwuv,ocuv->nchw', grads_dilated_padded_windows, W_rot180)
-
-        padding = self.init['padding']
-        if padding > 0:
-            return dX_padded[:, :, padding:-padding, padding:-padding]
-        else:
-            return dX_padded
-
-    def clear_grad(self):
-        self.grads = {'W': None, 'b': None}
-
-    def set_params(self, params):
-        """ 将可优化参数转换为 cupy 数组并赋值 """
-        for key in params.keys():
-            self.params[key] = cp.array(params[key])
+        ph, pw = self.padding
+        return dx[:, :, ph : X.shape[2] - ph, pw : X.shape[3] - pw]

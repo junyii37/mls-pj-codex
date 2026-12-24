@@ -1,3 +1,5 @@
 from .adam import Adam
-from .sgd import SGD
 from .mgd import MomentGD
+from .sgd import SGD
+
+__all__ = ["Adam", "MomentGD", "SGD"]

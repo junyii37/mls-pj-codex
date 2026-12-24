@@ -1,2 +1,4 @@
-from .crossentropy import CrossEntropy
-from .tradesloss import *
+from .crossentropy import CrossEntropy, accuracy, softmax
+from .tradesloss import TRADESLoss
+
+__all__ = ["CrossEntropy", "TRADESLoss", "accuracy", "softmax"]

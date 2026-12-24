@@ -1,4 +1,4 @@
-class Loss():
+class Loss:
     def __init__(self):
         self.model = None
 
